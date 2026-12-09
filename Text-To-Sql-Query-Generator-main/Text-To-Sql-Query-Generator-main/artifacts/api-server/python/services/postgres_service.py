@@ -56,6 +56,23 @@ def get_pg_schema(row_dict: dict, schema: str = "public") -> str:
         )
         tables = [r[0] for r in cur.fetchall()]
 
+        # Fetch table constraints (check, primary key, foreign key, unique)
+        cur.execute(
+            """
+            SELECT c.relname, pg_get_constraintdef(con.oid)
+            FROM pg_constraint con
+            JOIN pg_class c ON c.oid = con.conrelid
+            JOIN pg_namespace n ON n.oid = con.connamespace
+            WHERE n.nspname = %s
+              AND con.contype IN ('c', 'p', 'f', 'u')
+            ORDER BY c.relname, con.contype, con.conname
+            """,
+            (schema,),
+        )
+        constraints_by_table: dict[str, list[str]] = {}
+        for relname, cdef in cur.fetchall():
+            constraints_by_table.setdefault(relname, []).append(cdef)
+
         parts: list[str] = []
         for tbl in tables:
             cur.execute(
@@ -69,9 +86,17 @@ def get_pg_schema(row_dict: dict, schema: str = "public") -> str:
             )
             cols = cur.fetchall()
             col_defs = ", ".join(
-                f"{c[0]} {c[1]}{'?' if c[2] == 'YES' else ''}" for c in cols
+                f"{c[0]} {c[1]}{'?' if c[2] == 'YES' else ''}"
+                f"{f' DEFAULT {c[3]}' if c[3] else ''}"
+                for c in cols
             )
-            parts.append(f"Table {tbl}: ({col_defs})")
+            tbl_constraints = constraints_by_table.get(tbl, [])
+            constraint_suffix = (
+                f" | Constraints: {'; '.join(tbl_constraints)}"
+                if tbl_constraints
+                else ""
+            )
+            parts.append(f"Table {tbl}: ({col_defs}){constraint_suffix}")
 
         cur.close()
         con.close()
@@ -86,26 +111,32 @@ def execute_pg_query(row_dict: dict, sql: str) -> tuple[list[str], list[dict[str
     """
     dsn = _build_dsn(row_dict)
     con = psycopg2.connect(dsn)
-    cur = con.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    try:
+        cur = con.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
 
-    t0 = time.perf_counter()
-    cur.execute(sql)
-    rows_raw = cur.fetchall() if cur.description else []
-    elapsed_ms = (time.perf_counter() - t0) * 1000
+        t0 = time.perf_counter()
+        cur.execute(sql)
+        rows_raw = cur.fetchall() if cur.description else []
+        elapsed_ms = (time.perf_counter() - t0) * 1000
 
-    columns: list[str] = [desc.name for desc in cur.description] if cur.description else []
-    
-    rows: list[dict[str, Any]] = []
-    for r in rows_raw:
-        row_map = {}
-        for col in columns:
-            val = r[col]
-            if hasattr(val, 'isoformat'):
-                row_map[col] = val.isoformat()
-            else:
-                row_map[col] = val
-        rows.append(row_map)
+        columns: list[str] = [desc.name for desc in cur.description] if cur.description else []
 
-    cur.close()
-    con.close()
-    return columns, rows, elapsed_ms
+        rows: list[dict[str, Any]] = []
+        for r in rows_raw:
+            row_map = {}
+            for col in columns:
+                val = r[col]
+                if hasattr(val, 'isoformat'):
+                    row_map[col] = val.isoformat()
+                else:
+                    row_map[col] = val
+            rows.append(row_map)
+
+        con.commit()
+        cur.close()
+        return columns, rows, elapsed_ms
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()

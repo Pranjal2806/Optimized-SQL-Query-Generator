@@ -13,6 +13,12 @@ GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
+GROQ_MODELS = [
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b",
+]
+
 # Free models to try in order (first working one wins)
 OPENROUTER_FREE_MODELS = [
     "meta-llama/llama-3.3-70b-instruct:free",
@@ -23,8 +29,47 @@ OPENROUTER_FREE_MODELS = [
 ]
 
 
+def _is_configured(api_key: str) -> bool:
+    """Return True when an API key is non-empty and not an .env.example placeholder."""
+    cleaned = api_key.strip()
+    return bool(cleaned) and not cleaned.startswith("your_")
+
+
+async def _call_openai_compatible(
+    url: str,
+    api_key: str,
+    models: list[str],
+    prompt: str,
+    provider_label: str,
+    extra_headers: dict[str, str] | None = None,
+) -> str:
+    """Call an OpenAI-compatible chat completions endpoint across fallback models."""
+    headers = {"Authorization": f"Bearer {api_key}", **(extra_headers or {})}
+    last_err: Exception | None = None
+    async with httpx.AsyncClient(timeout=30) as client:
+        for model in models:
+            try:
+                resp = await client.post(
+                    url,
+                    headers=headers,
+                    json={
+                        "model": model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.1,
+                        "max_tokens": 2048,
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                return data["choices"][0]["message"]["content"]
+            except Exception as e:
+                last_err = e
+                continue
+    raise RuntimeError(f"All {provider_label} models failed. Last error: {last_err}")
+
+
 async def _call_gemini(prompt: str) -> str:
-    if not GEMINI_API_KEY:
+    if not _is_configured(GEMINI_API_KEY):
         raise ValueError("GEMINI_API_KEY not set")
     async with httpx.AsyncClient(timeout=30) as client:
         resp = await client.post(
@@ -40,52 +85,27 @@ async def _call_gemini(prompt: str) -> str:
 
 
 async def _call_groq(prompt: str) -> str:
-    if not GROQ_API_KEY:
+    if not _is_configured(GROQ_API_KEY):
         raise ValueError("GROQ_API_KEY not set")
-    async with httpx.AsyncClient(timeout=30) as client:
-        resp = await client.post(
-            GROQ_URL,
-            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-            json={
-                "model": "llama-3.1-8b-instant",
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.1,
-                "max_tokens": 2048
-            }
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        return data["choices"][0]["message"]["content"]
+    return await _call_openai_compatible(
+        GROQ_URL, GROQ_API_KEY, GROQ_MODELS, prompt, "Groq"
+    )
 
 
 async def _call_openrouter(prompt: str) -> str:
-    if not OPENROUTER_API_KEY:
+    if not _is_configured(OPENROUTER_API_KEY):
         raise ValueError("OPENROUTER_API_KEY not set")
-    last_err: Exception | None = None
-    async with httpx.AsyncClient(timeout=30) as client:
-        for model in OPENROUTER_FREE_MODELS:
-            try:
-                resp = await client.post(
-                    OPENROUTER_URL,
-                    headers={
-                        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-                        "HTTP-Referer": "https://ai-sql-generator.repl.co",
-                        "X-Title": "AI SQL Generator"
-                    },
-                    json={
-                        "model": model,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "temperature": 0.1,
-                        "max_tokens": 2048
-                    }
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                return data["choices"][0]["message"]["content"]
-            except Exception as e:
-                last_err = e
-                continue
-    raise RuntimeError(f"All OpenRouter free models failed. Last error: {last_err}")
+    return await _call_openai_compatible(
+        OPENROUTER_URL,
+        OPENROUTER_API_KEY,
+        OPENROUTER_FREE_MODELS,
+        prompt,
+        "OpenRouter",
+        extra_headers={
+            "HTTP-Referer": "https://ai-sql-generator.repl.co",
+            "X-Title": "AI SQL Generator",
+        },
+    )
 
 
 async def generate_text(prompt: str) -> tuple[str, str]:
@@ -94,11 +114,11 @@ async def generate_text(prompt: str) -> tuple[str, str]:
     Returns (text, provider_name).
     """
     providers = []
-    if GEMINI_API_KEY:
+    if _is_configured(GEMINI_API_KEY):
         providers.append(("gemini", _call_gemini))
-    if GROQ_API_KEY:
+    if _is_configured(GROQ_API_KEY):
         providers.append(("groq", _call_groq))
-    if OPENROUTER_API_KEY:
+    if _is_configured(OPENROUTER_API_KEY):
         providers.append(("openrouter", _call_openrouter))
 
     if not providers:
